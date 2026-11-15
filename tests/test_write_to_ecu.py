@@ -342,3 +342,97 @@ def test_uflash_rsa_probe_skipped_on_relocated_build(
     assert res["complete"] is True
     assert bool(probe_calls) is expect_probe
     assert res["rsa_probe"].get("skipped", False) is relocated
+
+
+def _relocate_uflash(synth_uflash: bytes, instr: bytes) -> bytes:
+    """SH850T01…V200-style image: the 16-byte RSA frame shifted +0x1A from 0x342A to 0x3444."""
+    frame = bytes.fromhex("80ff76148051") + instr + bytes.fromhex("1d504006ff00")
+    uf = bytearray(synth_uflash)
+    uf[0x342A - 6 : 0x342A + 10] = bytes(16)   # clear the canonical frame
+    uf[0x3444 - 6 : 0x3444 + 10] = frame        # plant the relocated one
+    return bytes(uf)
+
+
+@pytest.mark.parametrize(("relocated", "expect_probe"), [(False, True), (True, False)])
+def test_can_verify_skips_live_probe_on_relocated_build(
+    relocated: bool, expect_probe: bool, synth_uflash: bytes, tmp_path: Path, monkeypatch
+) -> None:
+    """`verify` must not fire the known-build RSA probe (which hangs the RAM-Loader) on a relocated FBL
+    build — it reports the RSA state from the Uflash image it already read instead. A canonical build still
+    runs the probe."""
+    import contextlib
+
+    from contitool.can import workflows
+    from contitool.core.constants import UFLASH_ADDR_START, PATCH_UFLASH_RSA_OK
+
+    # Engineering (RSA-Free) image so the image-derived status is 0, matching the probe stub below.
+    ecu_uf = _relocate_uflash(synth_uflash, PATCH_UFLASH_RSA_OK) if relocated else bytearray(synth_uflash)
+    if not relocated:
+        ecu_uf[0x342A : 0x342A + 4] = PATCH_UFLASH_RSA_OK
+    ecu_uf = bytes(ecu_uf)
+
+    probe_calls: list[int] = []
+
+    def read_area(_link, start, end, path, reference=None, **_kw):
+        data = ecu_uf if start == UFLASH_ADDR_START else b"\xff" * (end - start)
+        path.write_bytes(data)
+        return {"reference_match": True, "first_mismatch_address": None}
+
+    monkeypatch.setattr(workflows, "J533CanLink", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(workflows, "enter_ram_loader", lambda *a, **k: {})
+    monkeypatch.setattr(workflows, "read_memory_area", read_area)
+    monkeypatch.setattr(
+        workflows, "run_rsa_probe", lambda *a, **k: probe_calls.append(1) or {"rsa_status": 0},
+    )
+
+    rep = workflows.can_verify("fake", session_dir=tmp_path / "v", return_to_app=False)
+
+    assert rep["complete"] is True
+    assert bool(probe_calls) is expect_probe
+    assert rep["rsa_probe"].get("skipped", False) is relocated
+    assert rep["rsa_status"] == 0   # Engineering RSA-Free, whether measured or image-derived
+
+
+@pytest.mark.parametrize("relocated", [False, True])
+def test_cflash_stock_rsa_refusal_holds_without_the_probe_on_relocated_build(
+    relocated: bool, synth_cflash: bytes, synth_uflash: bytes, tmp_path: Path, monkeypatch
+) -> None:
+    """Flashing an unsigned application while stock RSA is active must be refused. On a relocated build the
+    probe is skipped (it would hang the loader), so the refusal must still hold from the Uflash image's
+    stock-RSA state — and the probe must not be called."""
+    import contextlib
+
+    from contitool.can import workflows
+    from contitool.core.constants import APP_BASE, CFLASH_ADDR_START, UFLASH_ADDR_START, STOCK_UFLASH_RSA_CMOV
+
+    ecu_cf = bytes(synth_cflash)
+    ecu_uf = _relocate_uflash(synth_uflash, STOCK_UFLASH_RSA_CMOV) if relocated else bytes(synth_uflash)
+    set_lang("en")
+    candidate = bytearray(synth_cflash)
+    candidate[APP_BASE + 0x100] ^= 0xFF   # an application-block change -> app_blocks non-empty
+
+    probe_calls: list[int] = []
+
+    def read_area(_link, start, end, path, reference=None, **_kw):
+        if start == CFLASH_ADDR_START:
+            data = ecu_cf[start - CFLASH_ADDR_START : end - CFLASH_ADDR_START]
+        elif start == UFLASH_ADDR_START:
+            data = ecu_uf
+        else:
+            data = b"\xff" * (end - start)
+        path.write_bytes(data)
+        return {"reference_match": reference is None or data == bytes(reference), "first_mismatch_address": None}
+
+    monkeypatch.setattr(workflows, "J533CanLink", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(workflows, "enter_ram_loader", lambda *a, **k: {})
+    monkeypatch.setattr(workflows, "read_memory_area", read_area)
+    monkeypatch.setattr(workflows, "_ecu_stuck_in_fbl", lambda *a, **k: False)
+    monkeypatch.setattr(
+        workflows, "run_rsa_probe", lambda *a, **k: probe_calls.append(1) or {"rsa_status": 2},  # stock
+    )
+
+    with pytest.raises(RuntimeError, match="Stock RSA-1024"):
+        workflows.can_write_cflash(
+            "fake", bytes(candidate), ignore_input_crc=True, session_dir=tmp_path / "cf", return_to_app=False,
+        )
+    assert bool(probe_calls) is (not relocated)   # probe runs only on the canonical build

@@ -1313,11 +1313,32 @@ def can_verify(
             report["uflash_signature_found"] = uf_info.signature_found
             report["uflash_rsa_bypassed"] = uf_info.rsa_bypassed
 
-            reporter.step(3, total_steps, tr("Запуск живого RSA-пробника в RAM (0x010033FC)", "Running live RSA verification probe in RAM (0x010033FC)"))
-            rsa_res = run_rsa_probe(link, reporter=reporter)
-            report["rsa_probe"] = rsa_res
-            report["rsa_status"] = rsa_res["rsa_status"]
-            if rsa_res["rsa_status"] == 0:
+            reporter.step(3, total_steps, tr("Проверка состояния RSA загрузчика", "Checking bootloader RSA state"))
+            if uf_info.rsa_offset == UFLASH_RSA_CMP_OFFSET:
+                rsa_res = run_rsa_probe(link, reporter=reporter)
+                report["rsa_probe"] = rsa_res
+                report["rsa_status"] = rsa_res["rsa_status"]
+            else:
+                # A relocated FBL build (located by signature) hardcodes a probe call setup it was never
+                # verified against — in the field it hangs the RAM-Loader. The Uflash image just read above
+                # already reveals the RSA state, so report it from there instead of firing the probe.
+                report["rsa_status"] = 0 if uf_info.rsa_bypassed else 2
+                rsa_res = {
+                    "skipped": True,
+                    "reason": "relocated_fbl_build",
+                    "rsa_offset": uf_info.rsa_offset,
+                    "rsa_status": report["rsa_status"],
+                }
+                report["rsa_probe"] = rsa_res
+                reporter.warning(
+                    tr(
+                        f"Живой RSA-пробник пропущен: нестандартная сборка загрузчика (RSA @ Uflash+0x{uf_info.rsa_offset:04X}), "
+                        "его нельзя безопасно вызвать. Состояние RSA определено по образу Uflash.",
+                        f"Live RSA probe skipped: non-standard FBL build (RSA @ Uflash+0x{uf_info.rsa_offset:04X}) that cannot "
+                        "be safely invoked. RSA state is derived from the Uflash image instead.",
+                    )
+                )
+            if report["rsa_status"] == 0:
                 reporter.success(
                     tr(
                         "Статус загрузчика: ИНЖЕНЕРНЫЙ RSA-FREE FBL АКТИВЕН (rsa_status = 0)",
@@ -2863,8 +2884,43 @@ def can_write_cflash(
         try:
             reporter.step(1, total_steps, tr("Вход в RAM-Loader и проверка загрузчика (RSA Probe)", "Entering RAM-Loader & probing bootloader state"))
             enter_ram_loader(link, reporter=reporter)
-            rsa_res = run_rsa_probe(link, reporter=reporter)
-            result["rsa_precheck"] = rsa_res
+            # The live RSA probe hardcodes a known-build call setup that hangs the RAM-Loader on FBL builds
+            # which relocate the RSA check (e.g. SH850T01…V200). Read the Uflash first and only probe on a
+            # canonical build — this precheck is informational and must never abort the flash.
+            uf_precheck_path = out_dir / "Uflash_precheck.bin"
+            read_memory_area(
+                link,
+                UFLASH_ADDR_START,
+                UFLASH_ADDR_START + UFLASH_SIZE,
+                uf_precheck_path,
+                label="Uflash (32 KB)",
+                reporter=reporter,
+            )
+            uf_precheck = analyze_uflash(uf_precheck_path.read_bytes())
+            result["uflash_precheck_sha256"] = uf_precheck.sha256
+            # rsa_status gates unsigned-app flashing below (0 = Engineering RSA-Free active, != 0 = stock RSA
+            # enforced). On a canonical build the live probe measures it; on a relocated build the probe would
+            # hang, so derive the same state from the Uflash image (rsa_bypassed == Engineering RSA-Free).
+            if uf_precheck.rsa_offset == UFLASH_RSA_CMP_OFFSET:
+                rsa_res = run_rsa_probe(link, reporter=reporter)
+                result["rsa_precheck"] = rsa_res
+                rsa_status = rsa_res["rsa_status"]
+            else:
+                rsa_status = 0 if uf_precheck.rsa_bypassed else 2
+                result["rsa_precheck"] = {
+                    "skipped": True,
+                    "reason": "relocated_fbl_build",
+                    "rsa_offset": uf_precheck.rsa_offset,
+                    "rsa_status": rsa_status,
+                }
+                reporter.warning(
+                    tr(
+                        f"Живой RSA-пробник пропущен: нестандартная сборка загрузчика (RSA @ Uflash+0x{uf_precheck.rsa_offset:04X}), "
+                        "его нельзя безопасно вызвать. Состояние RSA определено по образу Uflash; прошивка CodeFlash продолжается.",
+                        f"Live RSA probe skipped: non-standard FBL build (RSA @ Uflash+0x{uf_precheck.rsa_offset:04X}) that cannot "
+                        "be safely invoked. RSA state is derived from the Uflash image; CodeFlash flashing continues.",
+                    )
+                )
 
             backup_dir = out_dir / "backup"
             backup_dir.mkdir(parents=True, exist_ok=True)
@@ -2988,7 +3044,7 @@ def can_write_cflash(
                 ):
                     raise RuntimeError(f"CodeFlash readback mismatch at {rb.get('first_mismatch_address')!r}")
             else:
-                if app_blocks and rsa_res["rsa_status"] != 0 and signature_128b is None:
+                if app_blocks and rsa_status != 0 and signature_128b is None:
                     raise RuntimeError(
                         tr(
                             "В загрузчике Uflash активна заводская проверка RSA-1024 (rsa_status != 0)! "
