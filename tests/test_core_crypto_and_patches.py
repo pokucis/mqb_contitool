@@ -22,6 +22,7 @@ from contitool.core import (
     detect_dump_file,
     generate_rsa1024_e3_keypair,
     load_rsa1024_key_material,
+    locate_uflash_rsa_cmp,
     parse_hex_key,
     parse_slot_selector,
     ripemd160,
@@ -29,6 +30,7 @@ from contitool.core import (
     save_rsa1024_keypair_bundle,
     sign_fbl_odx_application,
     validate_dflash_bytes,
+    validate_uflash_bytes,
 )
 
 
@@ -99,6 +101,52 @@ def test_uflash_roundtrip_and_truncated_dflash_guard(synth_uflash: bytes, tmp_pa
     assert (det.kind, det.valid, det.uflash_info.signature_found) == ("uflash", True, False)
     with pytest.raises(ValueError):
         apply_uflash_rsa_patch(bytes(other_fbl))
+
+
+def test_uflash_relocated_rsa_build_is_located_and_patched(synth_uflash: bytes, tmp_path: Path) -> None:
+    # Real-world build SH850T01…V200 keeps the identical RSA `cmov`, but shifts the whole 16-byte frame
+    # +0x1A from the canonical 0x342A to 0x3444 (only the 2 pre-anchor displacement bytes differ). The
+    # tool must locate and patch it at its real offset instead of refusing it as a "truncated D-Flash".
+    CANON = 0x342A
+    SHIFTED = 0x3444
+    frame = bytes.fromhex("80ff76148051") + bytes.fromhex("e25714eb") + bytes.fromhex("1d504006ff00")
+
+    v200 = bytearray(synth_uflash)
+    v200[CANON - 6 : CANON + 10] = bytes(16)          # clear the canonical frame
+    v200[SHIFTED - 6 : SHIFTED + 10] = frame           # plant the relocated frame
+    v200[0x7000:0x7012] = b"SH850T01xxxxxxV200"
+    v200 = bytes(v200)
+
+    # located at its real offset, not the canonical one; a known build still resolves to 0x342A
+    assert locate_uflash_rsa_cmp(v200) == SHIFTED
+    assert locate_uflash_rsa_cmp(synth_uflash) == CANON
+    validate_uflash_bytes(v200)  # must not raise
+
+    info = analyze_uflash(v200)
+    assert info.signature_found and not info.rsa_bypassed
+    assert info.rsa_offset == SHIFTED
+
+    p = tmp_path / "Uflash.bin"
+    p.write_bytes(v200)
+    det = detect_dump_file(p)
+    assert (det.kind, det.valid, det.uflash_info.signature_found) == ("uflash", True, True)
+
+    # patch flips only the 4 instruction bytes at the relocated offset, and round-trips exactly
+    eng, _ = apply_uflash_rsa_patch(v200)
+    assert analyze_uflash(eng).rsa_bypassed
+    assert [i for i in range(len(v200)) if v200[i] != eng[i]] == [SHIFTED + d for d in range(4)]
+    stock, _ = apply_uflash_rsa_patch(eng, restore_stock=True)
+    assert stock == v200
+
+    # two relocated frames (neither canonical) is ambiguous — refuse rather than guess a patch site
+    ambiguous = bytearray(v200)
+    ambiguous[0x3500 - 6 : 0x3500 + 10] = frame
+    with pytest.raises(ValueError):
+        locate_uflash_rsa_cmp(bytes(ambiguous))
+
+    # a buffer with no RSA frame at all is refused outright
+    with pytest.raises(ValueError):
+        locate_uflash_rsa_cmp(b"\xff" * 0x8000)
 
 
 def test_turnkey_cp_binding_and_key_guardrails(synth_cflash: bytes, synth_dflash: bytes) -> None:

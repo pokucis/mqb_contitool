@@ -53,6 +53,7 @@ from contitool.core.analyzer import (
     analyze_dflash_swap,
     fbl_app_valid,
     analyze_uflash,
+    locate_uflash_rsa_cmp,
     split_cflash_or_app,
     validate_dflash_bytes,
     validate_uflash_bytes,
@@ -2013,14 +2014,16 @@ def can_write_uflash(
             else:
                 candidate, mod_desc = apply_uflash_rsa_patch(source_uf, restore_stock=restore_stock)
 
-            # Safety guard: unless raw_image is explicitly requested, candidate and physical Uflash
-            # may ONLY differ in the 4-byte RSA comparison instruction at +0x342A..+0x342D!
+            # Safety guard: unless raw_image is explicitly requested, candidate and physical Uflash may
+            # ONLY differ in the 4-byte RSA comparison instruction, located by signature (0x342A on known
+            # builds, elsewhere on relocated builds such as SH850T01…V200 at 0x3444).
+            rsa_off = locate_uflash_rsa_cmp(current_uf)
             diffs = [i for i in range(UFLASH_SIZE) if current_uf[i] != candidate[i]]
-            if not raw_image and any(not (UFLASH_RSA_CMP_OFFSET <= i < UFLASH_RSA_CMP_OFFSET + 4) for i in diffs):
+            if not raw_image and any(not (rsa_off <= i < rsa_off + 4) for i in diffs):
                 raise RuntimeError(
                     tr(
-                        "Входной файл Uflash не принадлежит этому шлюзу (отличается за пределами +0x342A)! Запись заблокирована.",
-                        "Input Uflash does not match physical Uflash outside +0x342A! Write refused for safety.",
+                        f"Входной файл Uflash не принадлежит этому шлюзу (отличается за пределами +0x{rsa_off:04X})! Запись заблокирована.",
+                        f"Input Uflash does not match physical Uflash outside +0x{rsa_off:04X}! Write refused for safety.",
                     )
                 )
 
@@ -2112,13 +2115,31 @@ def can_write_uflash(
             if not rb.get("reference_match"):
                 raise RuntimeError(f"Uflash readback mismatch at {rb.get('first_mismatch_address')!r}")
 
-            rsa_res = run_rsa_probe(link, reporter=reporter)
-            result["rsa_probe"] = rsa_res
-            cand_bypassed = analyze_uflash(candidate).rsa_bypassed
-            if cand_bypassed and rsa_res["rsa_status"] != 0:
-                raise RuntimeError(f"Engineering RSA bypass did not activate: {rsa_res}")
-            if not cand_bypassed and rsa_res["rsa_status"] == 0:
-                raise RuntimeError("Stock RSA verification was requested, but rsa_status is still 0")
+            # The live RSA probe (run_rsa_probe) hardcodes the known-build call setup — it invokes the
+            # verify routine at 0x010033FC with a 0xFF*128 payload proven only against builds whose RSA
+            # compare sits at the canonical offset. On a build located by signature elsewhere (e.g.
+            # SH850T01…V200, compare @0x3444) that payload is unverified and, as seen in the field, hangs
+            # the RAM-Loader. The byte-for-byte readback above already proves the exact engineering image
+            # is in flash, so on a relocated build skip the probe (keeping the loader alive for the rest of
+            # the flow) rather than hard-failing a successful write.
+            if rsa_off == UFLASH_RSA_CMP_OFFSET:
+                rsa_res = run_rsa_probe(link, reporter=reporter)
+                result["rsa_probe"] = rsa_res
+                cand_bypassed = analyze_uflash(candidate).rsa_bypassed
+                if cand_bypassed and rsa_res["rsa_status"] != 0:
+                    raise RuntimeError(f"Engineering RSA bypass did not activate: {rsa_res}")
+                if not cand_bypassed and rsa_res["rsa_status"] == 0:
+                    raise RuntimeError("Stock RSA verification was requested, but rsa_status is still 0")
+            else:
+                result["rsa_probe"] = {"skipped": True, "reason": "relocated_fbl_build", "rsa_offset": rsa_off}
+                reporter.warning(
+                    tr(
+                        f"Живой RSA-пробник пропущен: загрузчик нестандартной сборки (RSA @ Uflash+0x{rsa_off:04X}), "
+                        "его нельзя безопасно вызвать. Патч подтверждён побайтовой сверкой чтения (readback).",
+                        f"Live RSA probe skipped: non-standard FBL build (RSA @ Uflash+0x{rsa_off:04X}) that cannot "
+                        "be safely invoked. The patch is confirmed by the byte-for-byte readback instead.",
+                    )
+                )
 
             if return_to_app:
                 reporter.step(6, total_steps, tr("Перезапуск шлюза и проверка штатного режима (10 03 / 3E 00)", "Resetting gateway & verifying normal Application communication"))

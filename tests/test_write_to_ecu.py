@@ -300,3 +300,45 @@ def test_faci_block_packets_respect_the_page_cap() -> None:
     block = bytes(range(256)) * 40 + b"\xff" * (0x8000 - 40 * 256)  # 40 used pages in a 32 KB block
     pkts = build_cflash_faci_block_payloads(0x10000, block, max_pages_per_packet=32)
     assert [len(p) for p in pkts] == sorted([len(p) for p in pkts], reverse=True) and len(pkts) == 2  # 32 + 8 pages
+
+
+@pytest.mark.parametrize(("relocated", "expect_probe"), [(False, True), (True, False)])
+def test_uflash_rsa_probe_skipped_on_relocated_build(
+    relocated: bool, expect_probe: bool, synth_uflash: bytes, tmp_path: Path, monkeypatch
+) -> None:
+    """A write to a signature-located (relocated) FBL build must not fire the known-build RSA probe that
+    would hang the loader — the byte-for-byte readback already proves the patch. A canonical build still
+    runs the probe as before."""
+    import contextlib
+
+    from contitool.can import workflows
+
+    ecu_uf = bytearray(synth_uflash)  # canonical: stock RSA cmov @0x342A
+    if relocated:  # SH850T01…V200: identical cmov frame shifted +0x1A to 0x3444
+        frame = bytes.fromhex("80ff76148051") + bytes.fromhex("e25714eb") + bytes.fromhex("1d504006ff00")
+        ecu_uf[0x342A - 6 : 0x342A + 10] = bytes(16)
+        ecu_uf[0x3444 - 6 : 0x3444 + 10] = frame
+    ecu_uf = bytes(ecu_uf)
+
+    probe_calls: list[int] = []
+
+    def read_area(_link, start, end, path, reference=None, **_kw):
+        data = bytes(reference) if reference is not None else ecu_uf  # readback serves the candidate
+        path.write_bytes(data)
+        return {"reference_match": reference is None or data == bytes(reference), "first_mismatch_address": None}
+
+    monkeypatch.setattr(workflows, "J533CanLink", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(workflows, "enter_ram_loader", lambda *a, **k: {})
+    monkeypatch.setattr(workflows, "read_memory_area", read_area)
+    monkeypatch.setattr(workflows, "build_uflash_faci_payloads", lambda cand: ([b"x"], 10))
+    monkeypatch.setattr(
+        workflows, "_execute_faci_payloads",
+        lambda *a, **k: [{"loader_response": "0000", "marker": 1, "fstatr": 0x8000}],
+    )
+    monkeypatch.setattr(workflows, "run_rsa_probe", lambda *a, **k: probe_calls.append(1) or {"rsa_status": 0})
+
+    res = workflows.can_write_uflash("fake", session_dir=tmp_path / "uf", skip_full_backup=True, return_to_app=False)
+
+    assert res["complete"] is True
+    assert bool(probe_calls) is expect_probe
+    assert res["rsa_probe"].get("skipped", False) is relocated

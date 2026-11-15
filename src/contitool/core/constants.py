@@ -52,9 +52,16 @@ STOCK_CCP_BLACKLIST_CMOV = b"\xe0\xe7\x06\xe3"   # cmov nh, 0, r28, r28
 PATCH_CCP_BLACKLIST_NOP = b"\x00\x00\x00\x00"    # nop; nop
 STOCK_A167_BE = b"\xd2\x0d"                      # be +26
 PATCH_A167_NOP = b"\x00\x00"                     # nop
-UFLASH_RSA_CMP_OFFSET = 0x342A                   # 0x0100342A in Uflash.bin
+UFLASH_RSA_CMP_OFFSET = 0x342A                   # canonical offset (0x0100342A); newer builds relocate it
 STOCK_UFLASH_RSA_CMOV = b"\xe2\x57\x14\xeb"      # cmov ne, 2, r10, r29
 PATCH_UFLASH_RSA_OK = b"\x00\xea\x00\x00"        # mov 0, r29; nop
+# The RSA-verify instruction above is framed by a fixed 6-byte pre-anchor `80 ff ?? ?? 80 51` (the two
+# middle bytes are a build-specific branch displacement) and a fixed 6-byte post-anchor. The whole frame
+# moves between FBL builds (e.g. SH850T01…V200 shifts it +0x1A to 0x3444), so locate_uflash_rsa_cmp()
+# searches for this frame instead of trusting the canonical offset on unknown builds.
+UFLASH_RSA_PRE_ANCHOR_HEAD = b"\x80\xff"         # pre-anchor bytes 0..1 (0x342A-6 .. -4)
+UFLASH_RSA_PRE_ANCHOR_TAIL = b"\x80\x51"         # pre-anchor bytes 4..5 (0x342A-2 .. 0)
+UFLASH_RSA_POST_ANCHOR = b"\x1d\x50\x40\x06\xff\x00"  # post-anchor (offset+4 .. offset+10)
 
 # RSA-1024 (e = 3) key locations & stock VAG public moduli
 FBL_EXP_OFFSET = 0x0000A277

@@ -45,6 +45,9 @@ from contitool.core.constants import (
     SWAP_KEY_HDR,
     SlotSpec,
     UFLASH_RSA_CMP_OFFSET,
+    UFLASH_RSA_POST_ANCHOR,
+    UFLASH_RSA_PRE_ANCHOR_HEAD,
+    UFLASH_RSA_PRE_ANCHOR_TAIL,
     UFLASH_SIZE,
     ZDC_DATASET_SPECS,
     ZDC_MAINGW_FPA_INST1_MAP_OFF,
@@ -213,6 +216,63 @@ def split_cflash_or_app(raw: bytes) -> tuple[bytes, bytearray]:
     )
 
 
+def _uflash_rsa_frame_ok(uf: bytes, off: int) -> bool:
+    """True if a stock/patched RSA-verify instruction sits at `off` inside its fixed 16-byte frame.
+
+    Frame: `80 ff ?? ?? 80 51` (pre) + `<4-byte instr>` + `1d 50 40 06 ff 00` (post). The two `??` bytes
+    are a build-specific branch displacement and are intentionally not checked.
+    """
+    if off < 6 or off + 10 > len(uf):
+        return False
+    pre = uf[off - 6 : off]
+    return (
+        pre[0:2] == UFLASH_RSA_PRE_ANCHOR_HEAD
+        and pre[4:6] == UFLASH_RSA_PRE_ANCHOR_TAIL
+        and uf[off + 4 : off + 10] == UFLASH_RSA_POST_ANCHOR
+        and uf[off : off + 4] in (STOCK_UFLASH_RSA_CMOV, PATCH_UFLASH_RSA_OK)
+    )
+
+
+def locate_uflash_rsa_cmp(uf: bytes) -> int:
+    """Return the byte offset of the FBL RSA-verify instruction in a 32 KB Uflash image.
+
+    Builds we originally shipped place it at the canonical UFLASH_RSA_CMP_OFFSET (0x342A). Newer builds
+    (e.g. SH850T01…V200) relocate the whole frame — V200 shifts it +0x1A to 0x3444 — so fall back to a
+    unique search for the fixed frame. Raises ValueError when no single framed instruction is found.
+    """
+    if _uflash_rsa_frame_ok(uf, UFLASH_RSA_CMP_OFFSET):
+        return UFLASH_RSA_CMP_OFFSET
+    matches: list[int] = []
+    start = 0
+    while True:
+        i = uf.find(UFLASH_RSA_POST_ANCHOR, start)
+        if i == -1:
+            break
+        off = i - 4
+        if _uflash_rsa_frame_ok(uf, off):
+            matches.append(off)
+        start = i + 1
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise ValueError(
+            tr(
+                "Не найдена сигнатура проверки RSA в Uflash — этот файл не является загрузчиком FBL J533 "
+                "(возможно, это обрезанный 32 КБ D-Flash или образ неизвестной сборки)!",
+                "RSA verification signature not found anywhere in Uflash — this is not a J533 FBL bootloader "
+                "(it may be a truncated 32 KB D-Flash or an unknown build)!",
+            )
+        )
+    raise ValueError(
+        tr(
+            f"В Uflash найдено несколько сигнатур проверки RSA ({len(matches)}) — образ неоднозначен, "
+            "запись небезопасна.",
+            f"Multiple RSA verification signatures found in Uflash ({len(matches)}) — ambiguous image, "
+            "unsafe to patch.",
+        )
+    )
+
+
 def validate_uflash_bytes(uf: bytes) -> None:
     if len(uf) != UFLASH_SIZE:
         raise ValueError(
@@ -221,22 +281,7 @@ def validate_uflash_bytes(uf: bytes) -> None:
                 f"Expected Uflash.bin of 32,768 bytes (32 KB), got {len(uf):,} B",
             )
         )
-    anchor_pre = uf[UFLASH_RSA_CMP_OFFSET - 6 : UFLASH_RSA_CMP_OFFSET]
-    anchor_post = uf[UFLASH_RSA_CMP_OFFSET + 4 : UFLASH_RSA_CMP_OFFSET + 10]
-    mid = uf[UFLASH_RSA_CMP_OFFSET : UFLASH_RSA_CMP_OFFSET + 4]
-    if (
-        anchor_pre != bytes.fromhex("80ff38158051")
-        or anchor_post != bytes.fromhex("1d504006ff00")
-        or mid not in (STOCK_UFLASH_RSA_CMOV, PATCH_UFLASH_RSA_OK)
-    ):
-        raise ValueError(
-            tr(
-                "Не найдена сигнатура проверки RSA @ Uflash+0x342A — этот файл не является Uflash загрузчика J533 "
-                "(возможно, это обрезанный 32 КБ D-Flash от профиля R7F7010343AFP)!",
-                "RSA check signature @ Uflash+0x342A not found — this file is not a J533 FBL Uflash "
-                "(it may be a truncated 32 KB D-Flash read using R7F7010343AFP)!",
-            )
-        )
+    locate_uflash_rsa_cmp(uf)  # raises ValueError with a build-aware message if no RSA frame is found
 
 
 def validate_dflash_bytes(df: bytes) -> None:
@@ -431,6 +476,7 @@ class UflashSummary:
     signature_found: bool
     rsa_bypassed: bool = False
     raw_insn_hex: str = ""
+    rsa_offset: int = UFLASH_RSA_CMP_OFFSET
 
 
 def fbl_app_valid(cflash: bytes) -> bool:
@@ -865,18 +911,20 @@ def analyze_uflash(uf: bytes) -> UflashSummary:
             )
         )
     sha = hashlib.sha256(uf).hexdigest()
-    mid = uf[UFLASH_RSA_CMP_OFFSET : UFLASH_RSA_CMP_OFFSET + 4]
-    anchor_ok = (
-        uf[UFLASH_RSA_CMP_OFFSET - 6 : UFLASH_RSA_CMP_OFFSET] == bytes.fromhex("80ff38158051")
-        and uf[UFLASH_RSA_CMP_OFFSET + 4 : UFLASH_RSA_CMP_OFFSET + 10] == bytes.fromhex("1d504006ff00")
-        and mid in (STOCK_UFLASH_RSA_CMOV, PATCH_UFLASH_RSA_OK)
-    )
+    try:
+        off = locate_uflash_rsa_cmp(uf)
+        anchor_ok = True
+    except ValueError:
+        off = UFLASH_RSA_CMP_OFFSET
+        anchor_ok = False
+    mid = uf[off : off + 4]
     return UflashSummary(
         size=len(uf),
         sha256=sha,
         signature_found=anchor_ok,
         rsa_bypassed=(anchor_ok and mid == PATCH_UFLASH_RSA_OK),
         raw_insn_hex=mid.hex(),
+        rsa_offset=off,
     )
 
 

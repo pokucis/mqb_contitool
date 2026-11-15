@@ -23,6 +23,7 @@ from contitool.core.analyzer import (
     find_kschutz_hook_sites,
     find_ramloader_a167_sites,
     find_swap_rsa_modulus_sites,
+    locate_uflash_rsa_cmp,
     split_cflash_or_app,
     validate_dflash_bytes,
     validate_uflash_bytes,
@@ -58,7 +59,6 @@ from contitool.core.constants import (
     STOCK_MOVEA_0X40,
     STOCK_UFLASH_RSA_CMOV,
     SlotSpec,
-    UFLASH_RSA_CMP_OFFSET,
     UNSUPPORTED_DATASET_RU,
     UNSUPPORTED_DATASET_WARNING,
 )
@@ -165,23 +165,32 @@ def apply_uflash_rsa_patch(
     restore_stock: bool = False,
     reporter: OperationReporter = NULL_REPORTER,
 ) -> tuple[bytes, str]:
-    """Patch (or restore) Uflash.bin (+0x342A) so FBL CheckMemory (31 01 02 02) accepts unsigned .odx."""
-    reporter.step(1, 2, tr("Проверка сигнатуры бутлодера Uflash @ +0x342A", "Validating Uflash FBL signature @ +0x342A"))
+    """Patch (or restore) Uflash.bin so FBL CheckMemory (31 01 02 02) accepts unsigned .odx.
+
+    The RSA-verify instruction is located by signature (locate_uflash_rsa_cmp), so builds that relocate it
+    from the canonical 0x342A (e.g. SH850T01…V200 at 0x3444) are patched at their real offset.
+    """
+    reporter.step(1, 2, tr("Проверка сигнатуры бутлодера Uflash", "Validating Uflash FBL signature"))
     validate_uflash_bytes(uf_raw)
+    off = locate_uflash_rsa_cmp(uf_raw)
+    vaddr = 0x01000000 + off
     reporter.progress(50, 100)
-    reporter.step(2, 2, tr("Модификация инструкции проверки RSA @ 0x0100342A", "Updating RSA verification instruction @ 0x0100342A"))
+    reporter.step(2, 2, tr(
+        f"Модификация инструкции проверки RSA @ 0x{vaddr:08X}",
+        f"Updating RSA verification instruction @ 0x{vaddr:08X}",
+    ))
     uf = bytearray(uf_raw)
     if restore_stock:
-        uf[UFLASH_RSA_CMP_OFFSET : UFLASH_RSA_CMP_OFFSET + 4] = STOCK_UFLASH_RSA_CMOV
+        uf[off : off + 4] = STOCK_UFLASH_RSA_CMOV
         desc = tr(
-            "возврат штатной проверки RSA-1024 в Uflash.bin @ 0x0100342A (e2 57 14 eb)",
-            "restored stock RSA-1024 verification in Uflash.bin @ 0x0100342A (e2 57 14 eb)",
+            f"возврат штатной проверки RSA-1024 в Uflash.bin @ 0x{vaddr:08X} (e2 57 14 eb)",
+            f"restored stock RSA-1024 verification in Uflash.bin @ 0x{vaddr:08X} (e2 57 14 eb)",
         )
     else:
-        uf[UFLASH_RSA_CMP_OFFSET : UFLASH_RSA_CMP_OFFSET + 4] = PATCH_UFLASH_RSA_OK
+        uf[off : off + 4] = PATCH_UFLASH_RSA_OK
         desc = tr(
-            "инженерный RSA-Free загрузчик в Uflash.bin @ 0x0100342A (00 ea 00 00: приём любых .odx по UDS без RSA)",
-            "Engineering RSA-Free FBL in Uflash.bin @ 0x0100342A (00 ea 00 00: accepts any .odx over UDS without RSA)",
+            f"инженерный RSA-Free загрузчик в Uflash.bin @ 0x{vaddr:08X} (00 ea 00 00: приём любых .odx по UDS без RSA)",
+            f"Engineering RSA-Free FBL in Uflash.bin @ 0x{vaddr:08X} (00 ea 00 00: accepts any .odx over UDS without RSA)",
         )
     reporter.progress(100, 100)
     reporter.success(desc)
